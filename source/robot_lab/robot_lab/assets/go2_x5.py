@@ -18,7 +18,7 @@ from robot_lab.assets import ISAACLAB_ASSETS_DATA_DIR
 GO2_X5_CFG = ArticulationCfg(
     spawn=sim_utils.UrdfFileCfg(
         fix_base=False,
-        merge_fixed_joints=True,
+        merge_fixed_joints=False,
         replace_cylinders_with_capsules=False,
         asset_path=f"{ISAACLAB_ASSETS_DATA_DIR}/Robots/go2_x5/go2_x5.urdf",
         activate_contact_sensors=True,
@@ -54,6 +54,8 @@ GO2_X5_CFG = ArticulationCfg(
             "arm_joint4": 0.0,
             "arm_joint5": 0.0,
             "arm_joint6": 0.0,
+            # 夹爪关节（闭合状态）
+            "arm_joint7": 0.0,
         },
         joint_vel={".*": 0.0},
     ),
@@ -69,7 +71,7 @@ GO2_X5_CFG = ArticulationCfg(
             friction=0.0,
         ),
         "arm": DCMotorCfg(
-            joint_names_expr=["arm_joint.*"],
+            joint_names_expr=["arm_joint[1-6]"],
             effort_limit=15.0,
             saturation_effort=15.0,
             velocity_limit=3.0,
@@ -77,8 +79,14 @@ GO2_X5_CFG = ArticulationCfg(
             damping=0.5,
             friction=0.0,
         ),
+        "gripper": ImplicitActuatorCfg(
+            joint_names_expr=["arm_joint[7-8]"],
+            effort_limit=20.0,
+            velocity_limit=1.0,
+            stiffness=40.0,
+            damping=1.0,
+        ),
     },
 )
 """Configuration of Unitree Go2 using DC motor.
 """
-

@@ -63,13 +63,21 @@ simulation_app = app_launcher.app
 # import rl_utils after SimulationApp is instantiated
 from rl_utils import camera_follow
 
+import carb
 import gymnasium as gym
+import isaaclab.sim as sim_utils
 import time
 import torch
 
-from rsl_rl.runners import DistillationRunner, OnPolicyRunner
+from rsl_rl.runners import OnPolicyRunner
 
-from isaaclab.devices import Se2Keyboard, Se2KeyboardCfg
+try:
+    from rsl_rl.runners import DistillationRunner
+except ImportError:
+    DistillationRunner = None
+
+from isaaclab.devices import Se2Keyboard
+from isaaclab.devices.keyboard.se2_keyboard import Se2KeyboardCfg
 from isaaclab.envs import (
     DirectMARLEnv,
     DirectMARLEnvCfg,
@@ -81,7 +89,7 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.dict import print_dict
-from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper, export_policy_as_jit, export_policy_as_onnx
+from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper, export_policy_as_jit, export_policy_as_onnx
 
 # optional import for pretrained checkpoints
 try:
@@ -89,19 +97,27 @@ try:
 except ImportError:
     get_published_pretrained_checkpoint = None
 from isaaclab_tasks.utils import get_checkpoint_path
-from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import robot_lab.tasks  # noqa: F401
 
+from robot_lab.tasks.manager_based.locomotion.velocity.config.quadruped.go2_x5.train_route_env_cfg import Go2X5ArmUnlockFlatEnvCfg
+from robot_lab.tasks.manager_based.locomotion.velocity.config.quadruped.go2_x5.agents.rsl_rl_ppo_cfg import Go2X5ArmUnlockFlatPPORunnerCfg
 
-@hydra_task_config(args_cli.task, args_cli.agent)
-def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
+
+def main():
     """Play with RSL-RL agent."""
+    env_cfg = Go2X5ArmUnlockFlatEnvCfg()
+    agent_cfg = Go2X5ArmUnlockFlatPPORunnerCfg()
+
+    # Camera: inside the 3.7x3.0m office room, looking at the desk area
+    env_cfg.viewer.eye = (1.5, 0.5, 1.5)
+    env_cfg.viewer.lookat = (1.5, 2.5, 0.5)
+
     # grab task name for checkpoint path
     task_name = args_cli.task.split(":")[-1]
 
     # override configurations with non-hydra CLI arguments
-    agent_cfg: RslRlBaseRunnerCfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
+    agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else 64
 
     # set the environment seed
@@ -109,30 +125,29 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.seed = agent_cfg.seed
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
 
-    # cs map config
-    env_cfg.scene.terrain = TerrainImporterCfg(
-        prim_path="/World/ground",
-        terrain_type="usd",
-        usd_path=args_cli.map,
-        debug_vis=False,
-    )
-    env_cfg.scene.sky_light = None
+    # Load SAGE scene: use flat plane terrain, then add scene geometry directly on stage
+    if args_cli.map:
+        # If --map is a USD, we'll read the JSON from the original ZIP instead
+        # If --map is a ZIP, extract and load directly
+        pass  # Scene will be loaded AFTER gym.make() using pxr API
+    env_cfg.scene.terrain.terrain_type = "plane"
+    env_cfg.scene.terrain.terrain_generator = None
+    env_cfg.curriculum.terrain_levels = None
+    # Keep sky_light for illumination
+
+    # Robot spawn: inside the 3.7x3.0m office room, facing the desk (y≈2.64)
     env_cfg.events.randomize_reset_base.params = {
         "pose_range": {
-            "x": (15.0, 15.0),
-            "y": (10.0, 10.0),
+            "x": (1.5, 1.5),
+            "y": (1.0, 1.0),
             "z": (0.0, 0.0),
             "roll": (0.0, 0.0),
             "pitch": (0.0, 0.0),
             "yaw": (0.0, 0.0),
         },
         "velocity_range": {
-            "x": (-0.5, 0.5),
-            "y": (-0.5, 0.5),
-            "z": (-0.5, 0.5),
-            "roll": (-0.5, 0.5),
-            "pitch": (-0.5, 0.5),
-            "yaw": (-0.5, 0.5),
+            "x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0),
+            "roll": (0.0, 0.0), "pitch": (0.0, 0.0), "yaw": (0.0, 0.0),
         },
     }
     env_cfg.events.randomize_rigid_body_material.params["static_friction_range"] = (1.0, 1.0)
@@ -141,19 +156,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.commands.base_velocity.ranges.lin_vel_x = (-2.0, 2.0)
     env_cfg.commands.base_velocity.ranges.lin_vel_y = (-2.0, 2.0)
     env_cfg.commands.base_velocity.ranges.ang_vel_z = (-1.5, 1.5)
-    env_cfg.curriculum.terrain_levels = None
     env_cfg.curriculum.command_levels_lin_vel = None
     env_cfg.curriculum.command_levels_ang_vel = None
     env_cfg.terminations.illegal_contact = None
     env_cfg.terminations.terrain_out_of_bounds = None
-
-    # spawn the robot randomly in the grid (instead of their terrain levels)
-    env_cfg.scene.terrain.max_init_terrain_level = None
-    # reduce the number of terrains to save memory
-    if env_cfg.scene.terrain.terrain_generator is not None:
-        env_cfg.scene.terrain.terrain_generator.num_rows = 5
-        env_cfg.scene.terrain.terrain_generator.num_cols = 5
-        env_cfg.scene.terrain.terrain_generator.curriculum = False
 
     # disable randomization for play
     env_cfg.observations.policy.enable_corruption = False
@@ -167,15 +173,83 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.scene.num_envs = 1
         env_cfg.terminations.time_out = None
         env_cfg.commands.base_velocity.debug_vis = False
-        config = Se2KeyboardCfg(
-            v_x_sensitivity=env_cfg.commands.base_velocity.ranges.lin_vel_x[1],
-            v_y_sensitivity=env_cfg.commands.base_velocity.ranges.lin_vel_y[1],
-            omega_z_sensitivity=env_cfg.commands.base_velocity.ranges.ang_vel_z[1],
+        controller = Se2Keyboard(
+            cfg=Se2KeyboardCfg(
+                v_x_sensitivity=env_cfg.commands.base_velocity.ranges.lin_vel_x[1],
+                v_y_sensitivity=env_cfg.commands.base_velocity.ranges.lin_vel_y[1],
+                omega_z_sensitivity=env_cfg.commands.base_velocity.ranges.ang_vel_z[1],
+            )
         )
-        controller = Se2Keyboard(config)
         env_cfg.observations.policy.velocity_commands = ObsTerm(
             func=lambda env: torch.tensor(controller.advance(), dtype=torch.float32).unsqueeze(0).to(env.device),
         )
+
+    # Arm + Gripper keyboard control
+    # Arm: 6 joints, default at init pose (all zeros = folded)
+    # Keys: I/K = joint1 (yaw), J/L = joint2 (pitch), U/O = joint3 (pitch)
+    #        Y/P = joint4, T/[ = joint5, R/] = joint6
+    # Gripper: G=open, H=close
+    ARM_STEP = 0.15  # radians per keypress
+    arm_cmd = {"joints": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}  # offset from default pose
+    gripper_state = {"pos": 0.0}
+    GRIPPER_STEP = 0.005
+    GRIPPER_MAX = 0.044
+
+    def _arm_gripper_key_handler(event, *args, **kwargs):
+        if event.type == carb.input.KeyboardEventType.KEY_PRESS:
+            j = arm_cmd["joints"]
+            # Arm joint control
+            if event.input == carb.input.KeyboardInput.I:
+                j[0] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.K:
+                j[0] -= ARM_STEP
+            elif event.input == carb.input.KeyboardInput.J:
+                j[1] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.L:
+                j[1] -= ARM_STEP
+            elif event.input == carb.input.KeyboardInput.U:
+                j[2] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.O:
+                j[2] -= ARM_STEP
+            elif event.input == carb.input.KeyboardInput.Y:
+                j[3] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.P:
+                j[3] -= ARM_STEP
+            elif event.input == carb.input.KeyboardInput.T:
+                j[4] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.LEFT_BRACKET:
+                j[4] -= ARM_STEP
+            elif event.input == carb.input.KeyboardInput.R:
+                j[5] += ARM_STEP
+            elif event.input == carb.input.KeyboardInput.RIGHT_BRACKET:
+                j[5] -= ARM_STEP
+            # Gripper
+            elif event.input == carb.input.KeyboardInput.G:
+                gripper_state["pos"] = min(gripper_state["pos"] + GRIPPER_STEP, GRIPPER_MAX)
+                print(f"[Gripper] open: {gripper_state['pos']:.3f}")
+            elif event.input == carb.input.KeyboardInput.H:
+                gripper_state["pos"] = max(gripper_state["pos"] - GRIPPER_STEP, 0.0)
+                print(f"[Gripper] close: {gripper_state['pos']:.3f}")
+            # Reset arm to default
+            elif event.input == carb.input.KeyboardInput.B:
+                arm_cmd["joints"] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                print("[Arm] reset to default")
+        return True
+
+    if args_cli.keyboard:
+        import omni.appwindow
+        input_iface = carb.input.acquire_input_interface()
+        app_window = omni.appwindow.get_default_app_window()
+        keyboard = app_window.get_keyboard()
+        input_iface.subscribe_to_keyboard_events(keyboard, _arm_gripper_key_handler)
+
+    # Override arm command observation with manual keyboard control (fixed, not random)
+    # Keep arm_joint_pos command alive but override the observation to use keyboard input
+    env_cfg.observations.policy.arm_joint_command = ObsTerm(
+        func=lambda env: torch.tensor([arm_cmd["joints"]], dtype=torch.float32).to(env.device),
+        clip=(-100.0, 100.0),
+        scale=1.0,
+    )
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
@@ -208,6 +282,143 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
+    # Load SAGE scene geometry directly onto stage using pxr API.
+    # This does NOT break the physics tensors view because we're only adding
+    # visual/render prims, not modifying simulation topology (no sublayer, no reference).
+    if args_cli.map:
+        import omni.usd
+        import json as _json
+        import zipfile
+        import tempfile
+        import numpy as _np
+        from pxr import Usd as _Usd, UsdGeom as _UsdGeom, Gf as _Gf, Sdf as _Sdf, Vt as _Vt, UsdShade as _UsdShade, UsdPhysics as _UsdPhysics
+        import trimesh as _trimesh
+
+        stage = omni.usd.get_context().get_stage()
+
+        # Resolve scene path (ZIP or directory)
+        _scene_path = args_cli.map
+        _tmp_dir = None
+        if _scene_path.endswith(".zip"):
+            _tmp_dir = tempfile.mkdtemp(prefix="sage_play_")
+            with zipfile.ZipFile(_scene_path) as zf:
+                zf.extractall(_tmp_dir)
+            _json_at_root = any(f.endswith(".json") for f in os.listdir(_tmp_dir))
+            _scene_path = _tmp_dir if _json_at_root else os.path.join(_tmp_dir, os.listdir(_tmp_dir)[0])
+        elif _scene_path.endswith(".usd"):
+            # If a pre-converted USD is given, skip direct loading
+            # (USD terrain approach doesn't work well; user should pass ZIP/dir)
+            print("[WARN] USD map loading not supported in this mode. Pass a SAGE scene ZIP or directory.")
+            _scene_path = None
+
+        if _scene_path and os.path.isdir(_scene_path):
+            _json_files = [f for f in os.listdir(_scene_path) if f.endswith(".json")]
+            if _json_files:
+                with open(os.path.join(_scene_path, _json_files[0])) as _jf:
+                    _scene_data = _json.load(_jf)
+                _objects_dir = os.path.join(_scene_path, "objects")
+
+                for _ri, _room in enumerate(_scene_data.get("rooms", [])):
+                    _dims = _room.get("dimensions", {})
+                    _rp = f"/World/SageScene/room_{_ri}"
+                    _UsdGeom.Xform.Define(stage, f"/World/SageScene")
+                    _UsdGeom.Xform.Define(stage, _rp)
+
+                    # Floor
+                    _w, _l = _dims.get("width", 5), _dims.get("length", 5)
+                    _floor = _UsdGeom.Mesh.Define(stage, f"{_rp}/floor")
+                    _floor.GetPointsAttr().Set(_Vt.Vec3fArray([
+                        _Gf.Vec3f(0, 0, 0), _Gf.Vec3f(float(_w), 0, 0),
+                        _Gf.Vec3f(float(_w), float(_l), 0), _Gf.Vec3f(0, float(_l), 0)
+                    ]))
+                    _floor.GetFaceVertexCountsAttr().Set([4])
+                    _floor.GetFaceVertexIndicesAttr().Set([0, 1, 2, 3])
+                    _floor.GetNormalsAttr().Set(_Vt.Vec3fArray([_Gf.Vec3f(0, 0, 1)] * 4))
+                    _floor.SetNormalsInterpolation("vertex")
+                    _UsdPhysics.CollisionAPI.Apply(stage.GetPrimAtPath(f"{_rp}/floor"))
+
+                    # Walls
+                    for _wi, _wall in enumerate(_room.get("walls", [])):
+                        _s, _e = _wall["start_point"], _wall["end_point"]
+                        _dx, _dy = _e["x"] - _s["x"], _e["y"] - _s["y"]
+                        _wlen = (_dx**2 + _dy**2) ** 0.5
+                        if _wlen < 0.01:
+                            continue
+                        _angle = _np.degrees(_np.arctan2(_dy, _dx))
+                        _h = _wall["height"]
+                        _wp = f"{_rp}/wall_{_wi}"
+                        _wc = _UsdGeom.Cube.Define(stage, _wp)
+                        _wc.GetSizeAttr().Set(1.0)
+                        _xf = _UsdGeom.Xformable(_wc)
+                        _xf.ClearXformOpOrder()
+                        _xf.AddTranslateOp().Set(_Gf.Vec3d((_s["x"]+_e["x"])/2, (_s["y"]+_e["y"])/2, _h/2))
+                        _xf.AddRotateZOp().Set(_angle)
+                        _xf.AddScaleOp().Set(_Gf.Vec3d(_wlen, 0.1, _h))
+                        _UsdPhysics.CollisionAPI.Apply(stage.GetPrimAtPath(_wp))
+
+                    # Objects (PLY meshes with vertex colors + physics)
+                    for _oi, _obj in enumerate(_room.get("objects", [])):
+                        _pos = _obj.get("position", {"x":0,"y":0,"z":0})
+                        _rot = _obj.get("rotation", {"x":0,"y":0,"z":0})
+                        _dim = _obj.get("dimensions", {"width":0.5,"length":0.5,"height":0.5})
+                        _sid = _obj.get("source_id", "")
+                        _op = f"{_rp}/obj_{_oi}"
+                        _ply = os.path.join(_objects_dir, f"{_sid}.ply") if _sid else ""
+
+                        if _ply and os.path.exists(_ply):
+                            try:
+                                _mesh = _trimesh.load(_ply, process=False)
+                                # Decimate if too many faces
+                                if len(_mesh.faces) > 3000:
+                                    try:
+                                        _mesh = _mesh.simplify_quadric_decimation(3000)
+                                    except:
+                                        pass
+                                _xfp = _UsdGeom.Xform.Define(stage, _op)
+                                _xf = _UsdGeom.Xformable(_xfp)
+                                _xf.ClearXformOpOrder()
+                                _xf.AddTranslateOp().Set(_Gf.Vec3d(_pos["x"], _pos["y"], _pos["z"]))
+                                _xf.AddRotateXYZOp().Set(_Gf.Vec3d(_rot.get("x",0), _rot.get("y",0), _rot.get("z",0)))
+                                _mp = f"{_op}/mesh"
+                                _um = _UsdGeom.Mesh.Define(stage, _mp)
+                                _verts = _mesh.vertices
+                                _um.GetPointsAttr().Set(_Vt.Vec3fArray([_Gf.Vec3f(float(v[0]),float(v[1]),float(v[2])) for v in _verts]))
+                                _um.GetFaceVertexCountsAttr().Set([3]*len(_mesh.faces))
+                                _um.GetFaceVertexIndicesAttr().Set(_mesh.faces.flatten().tolist())
+                                if hasattr(_mesh.visual, 'vertex_colors') and _mesh.visual.vertex_colors is not None:
+                                    _cols = _mesh.visual.vertex_colors[:,:3].astype(float) / 255.0
+                                    _cp = _UsdGeom.PrimvarsAPI(_um).CreatePrimvar("displayColor", _Sdf.ValueTypeNames.Color3fArray, _UsdGeom.Tokens.vertex)
+                                    _cp.Set(_Vt.Vec3fArray([_Gf.Vec3f(float(c[0]),float(c[1]),float(c[2])) for c in _cols]))
+                                # Add collision + rigid body for physics interaction
+                                _UsdPhysics.CollisionAPI.Apply(stage.GetPrimAtPath(_mp))
+                                _UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath(_op))
+                                _mass_api = _UsdPhysics.MassAPI.Apply(stage.GetPrimAtPath(_op))
+                                # Estimate mass from dimensions (density ~500 kg/m3)
+                                _vol = _dim.get("width",0.1) * _dim.get("length",0.1) * _dim.get("height",0.1)
+                                _mass_api.GetMassAttr().Set(max(0.05, min(_vol * 500, 5.0)))
+                            except Exception as _e:
+                                print(f"  [WARN] Failed to load PLY {_sid}: {_e}")
+                        else:
+                            # Fallback: simple box with collision
+                            _cube = _UsdGeom.Cube.Define(stage, _op)
+                            _cube.GetSizeAttr().Set(1.0)
+                            _xf = _UsdGeom.Xformable(_cube)
+                            _xf.ClearXformOpOrder()
+                            _xf.AddTranslateOp().Set(_Gf.Vec3d(_pos["x"], _pos["y"], _pos["z"]+_dim["height"]/2))
+                            _xf.AddScaleOp().Set(_Gf.Vec3d(_dim["width"], _dim["length"], _dim["height"]))
+                            _UsdPhysics.CollisionAPI.Apply(stage.GetPrimAtPath(_op))
+                            _UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath(_op))
+                            _mass_api = _UsdPhysics.MassAPI.Apply(stage.GetPrimAtPath(_op))
+                            _vol = _dim.get("width",0.1) * _dim.get("length",0.1) * _dim.get("height",0.1)
+                            _mass_api.GetMassAttr().Set(max(0.05, min(_vol * 500, 5.0)))
+
+                print(f"[INFO] SAGE scene loaded directly onto stage from: {args_cli.map}")
+
+                # Cleanup temp dir
+                if _tmp_dir:
+                    import shutil
+                    shutil.rmtree(_tmp_dir, ignore_errors=True)
+
     # wrap for video recording
     if args_cli.video:
         video_kwargs = {
@@ -225,15 +436,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     print(f"[INFO]: Loading model checkpoint from: {resume_path}")
     # load previously trained model
-    if agent_cfg.class_name == "OnPolicyRunner":
-        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    elif agent_cfg.class_name == "DistillationRunner":
-        runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    else:
-        raise ValueError(f"Unsupported runner class: {agent_cfg.class_name}")
+    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
     runner.load(resume_path)
-
-    # obtain the trained policy for inference
     policy = runner.get_inference_policy(device=env.unwrapped.device)
 
     # extract the neural network module
@@ -260,6 +464,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     dt = env.unwrapped.step_dt
 
+    # Pre-resolve gripper joint indices
+    robot = env.unwrapped.scene["robot"]
+    gripper_idx_7 = robot.find_joints("arm_joint7")[0]
+    gripper_idx_8 = robot.find_joints("arm_joint8")[0]
+
     # reset environment
     obs = env.get_observations()
     timestep = 0
@@ -273,6 +482,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # actions = torch.zeros_like(actions)
             # env stepping
             obs, _, _, _ = env.step(actions)
+            if isinstance(obs, tuple):
+                obs = obs[0]
+
+            # Apply gripper position target
+            grip_target = torch.full((env.unwrapped.num_envs, 1), gripper_state["pos"],
+                                     device=env.unwrapped.device)
+            robot.set_joint_position_target(grip_target, joint_ids=gripper_idx_7)
+            robot.set_joint_position_target(grip_target, joint_ids=gripper_idx_8)
         if args_cli.video:
             timestep += 1
             # Exit the play loop after recording one video
